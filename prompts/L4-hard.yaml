@@ -1,0 +1,40 @@
+# Routing prompts, level 4 (hard): Proofs and hard multi-step problems: the reasoning lane.
+# Used by `.\run.ps1 test-routing` (tests/e2e/routing_e2e.py), sent by every team. Format: prompts/README.md
+
+level: 4
+name: hard
+description: 'Proofs and hard multi-step problems: the reasoning lane.'
+prompts:
+- id: maths-proof
+  description: Prove that the square root of 2 is irrational.
+  source: router probes (vLLMSemanticRouter router/probes.yaml)
+  expect_decisions:
+  - deep-reasoning
+  expect_lane: reasoning
+  messages:
+  - role: user
+    content: Prove that the square root of 2 is irrational, step by step.
+- id: proof-in-chinese
+  description: The same kind of proof, asked in Chinese.
+  source: router probes (vLLMSemanticRouter router/probes.yaml)
+  expect_decisions:
+  - deep-reasoning
+  expect_lane: reasoning
+  messages:
+  - role: user
+    content: 请严格证明：存在无穷多个形如 4k+3 的素数。
+- id: hard-code
+  description: 'A race condition that double-charged customers: concurrency + idempotency design.'
+  source: router probes (vLLMSemanticRouter router/probes.yaml)
+  expect_decisions:
+  - deep-reasoning
+  - code
+  expect_lane:
+  - balanced
+  - reasoning
+  messages:
+  - role: user
+    content: Payment requests can arrive twice in parallel when clients retry. Our handler checks a payments table
+      for the idempotency key, then inserts and charges the card. We double-charged two customers last week. Find
+      every race condition in this design and give a correct implementation for Postgres under READ COMMITTED, with
+      tests that prove it.

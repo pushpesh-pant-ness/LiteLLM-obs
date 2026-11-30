@@ -1,0 +1,75 @@
+# Routing prompts, level 3 (moderate): Code, worked maths, analysis and longer writing: the balanced lane.
+# Used by `.\run.ps1 test-routing` (tests/e2e/routing_e2e.py), sent by every team. Format: prompts/README.md
+
+level: 3
+name: moderate
+description: 'Code, worked maths, analysis and longer writing: the balanced lane.'
+prompts:
+- id: coding
+  description: Write a function with unit tests.
+  source: router probes (vLLMSemanticRouter router/probes.yaml)
+  expect_decisions:
+  - code
+  expect_lane: balanced
+  messages:
+  - role: user
+    content: Write a Python function that parses ISO-8601 timestamps with time zones, and add pytest unit tests
+      for it.
+- id: worked-calculation
+  description: A mortgage payment with formula and steps (maths, not a proof).
+  source: router probes (vLLMSemanticRouter router/probes.yaml)
+  expect_decisions:
+  - math
+  expect_lane: balanced
+  messages:
+  - role: user
+    content: What's the monthly payment on a $300,000 mortgage at 6.5% fixed for 30 years? Show the formula and
+      the steps.
+- id: analysis
+  description: Compare three event stores and recommend one (gateway extra).
+  source: gateway extra
+  expect_decisions:
+  - analysis
+  - detailed
+  - deep-reasoning
+  expect_lane:
+  - balanced
+  - reasoning
+  messages:
+  - role: user
+    content: 'We run event sourcing for 40 microservices. Compare PostgreSQL with an append-only events table, Kafka
+      with compacted topics, and EventStoreDB for our event store: consistency, replay speed, operations effort
+      and cost. Recommend one and explain the trade-offs.'
+- id: detailed-writing
+  description: Draft a full company policy.
+  source: router probes (vLLMSemanticRouter router/probes.yaml)
+  expect_decisions:
+  - detailed
+  - deep-reasoning
+  expect_lane:
+  - balanced
+  - reasoning
+  messages:
+  - role: user
+    content: Draft a remote work policy for a 300-person software company. Include eligibility, core hours across
+      three time zones, equipment and home-office stipends, security requirements for working from public places,
+      and how exceptions are approved.
+- id: follow-up
+  description: A follow-up turn on an earlier SQL answer (gateway extra).
+  source: gateway extra
+  expect_decisions:
+  - code
+  - quick-task
+  - simple
+  - detailed
+  expect_lane:
+  - balanced
+  - fast
+  messages:
+  - role: user
+    content: Write a SQL query that returns the 5 customers with the highest total order value.
+  - role: assistant
+    content: SELECT customer_id, SUM(amount) AS total FROM orders GROUP BY customer_id ORDER BY total DESC LIMIT
+      5;
+  - role: user
+    content: Now also include the customer's name from the customers table.

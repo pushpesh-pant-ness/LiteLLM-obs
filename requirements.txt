@@ -1,8 +1,8 @@
 # Python packages used by this project's code.
 #
-# You do NOT need these to run the gateway: run.ps1 / run.sh execute every tool inside the LiteLLM
-# Docker image, which already contains them. Install them only to work on the code locally
-# (IDE autocomplete, type checking, linting, running tools/render.py outside Docker):
+# You do NOT need these to run or test the gateway: run.ps1 / run.sh execute every tool and test
+# inside Docker images that already contain them (`.\run.ps1 test-unit` for the offline tests).
+# Install them only to work on the code locally (IDE autocomplete, type checking, linting):
 #
 #   python -m venv .venv
 #   .venv\Scripts\activate          (Git Bash / Linux / macOS: source .venv/bin/activate)
@@ -10,11 +10,18 @@
 #
 # System requirements (Docker, RAM, disk, ports): README.md > Requirements.
 
-# tools/render.py, tools/provision.py, tools/selftest.py - config files are YAML
+# tools/render.py, tools/provision.py, tests/ - config and prompt files are YAML
 PyYAML>=6.0
 
-# gateway/hooks/*.py - hooks subclass LiteLLM's CustomLogger and raise fastapi.HTTPException.
+# gateway/hooks/*.py - hooks subclass LiteLLM's CustomLogger and raise fastapi.HTTPException;
+# the autorouter calls the Router with httpx and writes to Postgres with psycopg.
 # Keep the litellm pin equal to the version the stack runs (config/stack.yaml, images.lock).
 # (Not litellm[proxy]: that extra pulls the whole proxy server, which the hooks don't need.)
 litellm==1.111.0
 fastapi>=0.115
+httpx>=0.27
+psycopg[binary]>=3.2
+
+# tests/ (offline): pytest; jsonschema for the Router policy schema test
+pytest>=8
+jsonschema>=4.20

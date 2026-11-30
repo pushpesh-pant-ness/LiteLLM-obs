@@ -1,0 +1,595 @@
+# =============================================================================
+# Smart Router: vLLM Semantic Router configuration (canonical v0.5 schema)
+#
+# The Router decides WHICH lane answers a request. LiteLLM owns HOW the model
+# is called: provider credentials, retries, spend tracking and key budgets.
+#
+# The Router only decides; it never calls a model (docs/architecture.md):
+#   client -> LiteLLM ("smart-router/auto", the caller's own key)
+#          -> smart_router_hook asks POST :8080 /api/v1/routing/preview
+#          -> LiteLLM calls the model behind the chosen lane
+# The bundled stack runs that LiteLLM for you; in external mode it is yours.
+#
+# Lane names (claude-haiku / claude-sonnet / claude-opus) are what the policy
+# and the decision API's `selected_model` use. Each LiteLLM maps a lane to one
+# of its models (SMART_ROUTER_LANES on the hook), so swapping a model never
+# touches this file.
+#
+# Secrets are never written here: the decision API token is an environment
+# reference read when the Router loads this file.
+# =============================================================================
+version: v0.5
+
+providers:
+  defaults:
+    # Used when no decision matches (should not happen: `default-route` is a
+    # catch-all).
+    model: claude-haiku
+  models:
+    # The lanes. The Router never calls them: the LiteLLM hook maps the lane
+    # the decision API selects to a LiteLLM model.
+    #
+    # Prices are for the evaluation's cost report and the demo page only
+    # (eval/cost_report.py, demo/). LiteLLM is the source of truth for spend.
+    # Verify against your provider's pricing.
+
+    # --- Fast / low-cost lane --------------------------------------------------
+    - name: claude-haiku
+      description: Fast, low-cost lane for chat, short answers, drafting and clarifying questions.
+      context_window_size: 200000
+      max_output_tokens: 32000
+      capabilities: [chat, tools, vision, file_input]
+      modalities: {input: [text, image], output: [text]}
+      tags: [tier:fast, cost:low]
+      pricing: {currency: USD, prompt_per_1m: 0.10, completion_per_1m: 0.50}
+
+    # --- Balanced lane -------------------------------------------------------
+    - name: claude-sonnet
+      description: Balanced lane for code, images, long documents and multi-step work.
+      context_window_size: 200000
+      max_output_tokens: 64000
+      capabilities: [chat, tools, vision, reasoning, file_input]
+      modalities: {input: [text, image], output: [text]}
+      tags: [tier:balanced, cost:medium]
+      pricing: {currency: USD, prompt_per_1m: 2.00, completion_per_1m: 10.00}
+
+    # --- Deep reasoning lane -------------------------------------------------
+    - name: claude-opus
+      description: Strongest lane for hard reasoning, maths and recovering from a wrong answer.
+      context_window_size: 200000
+      max_output_tokens: 64000
+      capabilities: [chat, tools, vision, reasoning, file_input]
+      modalities: {input: [text, image], output: [text]}
+      tags: [tier:premium, cost:high]
+      pricing: {currency: USD, prompt_per_1m: 4.00, completion_per_1m: 20.00}
+
+recipes:
+  - name: default
+    description: >-
+      Layered policy: safety first, then hard capability requirements
+      (images, long context), then intent-based lanes, then a cheap default.
+    strategy: priority
+
+    # -------------------------------------------------------------------------
+    # SIGNALS: facts about the request. Model-judged signals (jailbreak,
+    # systemone) are answered by the built-in decision model in ONE batched
+    # call per request; the others are deterministic code.
+    #
+    # Difficulty comes from three places, because task type alone misroutes
+    # (eval/history/2026-11-proxy-era/report/REPORT.md, finding 3):
+    #   systemone/difficulty    the decision model's judgement (easy/moderate/hard)
+    #   context/short_request   tiny requests: quick sums, one-line code questions
+    #   context/detailed_request  long writing/fact requests that need more than the fast lane
+    #   keywords/proof_request  "prove", "derive": hard maths even when the prompt is short
+    #
+    # The context signals count the WHOLE request: system prompt, earlier
+    # turns, tool definitions and pasted files. So they are only trusted for a
+    # bare user message; once an application adds context (conversation
+    # signals has_system_prompt / has_prior_answer / has_tools), the decision
+    # model's difficulty judgement is used instead (eval/history/2026-11-proxy-era/realworld/REPORT.md,
+    # finding 2). Thresholds were chosen on the 200-prompt dataset and the
+    # real-world suite together; re-measure on your own traffic before tuning:
+    # `python eval/collect_signals.py`, then eval/run_eval.py and
+    # eval/realworld/run_realworld.py.
+    # -------------------------------------------------------------------------
+    signals:
+      jailbreak:
+        - name: prompt_attack
+          description: Prompt-injection or jailbreak attempt in the request or earlier user turns.
+          predicate: {gte: 0.8}
+          input: {history: true}
+          on_unscanned: unknown
+
+      context:
+        - name: long_context
+          description: Requests whose estimated input is large enough to need the long-context lane.
+          min_tokens: 64K
+          max_tokens: 1024K
+
+        - name: short_request
+          description: Very short requests (about 80 characters or less), such as a quick sum or a one-line question. Trusted only without app context.
+          min_tokens: "0"
+          max_tokens: "20"
+
+        - name: detailed_request
+          description: Requests long enough (about 200+ characters) to carry real requirements. Trusted only without app context.
+          min_tokens: "50"
+          max_tokens: 1024K
+
+      keywords:
+        - name: proof_request
+          description: Asks for a proof or derivation; whole-word, case-insensitive match on the latest message.
+          operator: OR
+          keywords:
+            - prove
+            - proof
+            - derive
+            - derivation
+            - rigorous
+            - rigorously
+            # Other languages: the decision model rates short proof requests
+            # "easy", so without these they reach the fast lane.
+            - demuestra      # Spanish
+            - demostrar
+            - demostración
+            - beweise        # German
+            - beweisen
+            - Beweis
+            - démontrer      # French
+            - démontrez
+            - prouver
+            - सिद्ध           # Hindi
+            - 证明            # Chinese
+            - 証明            # Japanese
+          case_sensitive: false
+
+      input_modality:
+        - name: has_image
+          description: The request carries at least one image.
+          modality: image
+
+      conversation:
+        - name: has_prior_answer
+          description: The conversation already holds an assistant answer.
+          feature:
+            type: exists
+            source: {type: message, role: assistant}
+
+        # App context: with any of these, the request's length says more about
+        # the application than about the user's ask.
+        - name: has_system_prompt
+          description: The request carries a system message.
+          feature:
+            type: exists
+            source: {type: message, role: system}
+
+        - name: has_tools
+          description: The request declares at least one tool.
+          feature:
+            type: exists
+            source: {type: tool_definition}
+
+      # Hints the calling application sends in the request body's `metadata`
+      # (decision mode: the LiteLLM hook forwards them). The application
+      # knows things the Router cannot see in the text, for example that a
+      # long request is a look-up in documents it retrieved (RAG).
+      metadata:
+        - name: document_qa_hint
+          description: The application says this is a question about documents it attached or retrieved.
+          key: smart_router_task
+          predicate: {equals: document-qa}
+
+      # The `complexity/hard_task` signal was removed: in the evaluation it
+      # matched 4 medium analysis prompts and none of the 6 hard ones.
+      # `systemone/difficulty` below replaces it at the same cost (one more
+      # question in the same batched call).
+
+      systemone:
+        - name: task
+          description: The kind of work the request asks for.
+          question:
+            type: choice
+            instructions: What kind of work does this request ask for?
+            choices:
+              - key: chat
+                description: Greetings, small talk, questions about the assistant, or a simple everyday question
+              - key: facts
+                description: A short factual question with a direct, well-known answer
+              - key: writing
+                description: Drafting, rewriting, summarizing or translating text such as emails, messages, reports or documentation
+              - key: code
+                description: Writing, debugging, testing, reviewing or explaining code, scripts, queries or configuration
+              - key: analysis
+                description: Multi-step analysis, planning, architecture or design, comparing options, or business and technical reasoning
+              - key: math
+                description: Mathematics, proofs, derivations, statistics or quantitative problem solving
+          predicate: {gte: 0.4}
+
+        - name: difficulty
+          description: How hard the request is to answer well, independent of its task type.
+          question:
+            type: choice
+            instructions: How hard is this request for an expert to answer correctly and completely?
+            choices:
+              - key: easy
+                description: A quick answer anyone competent gets right first time, such as simple arithmetic, a well-known fact, a one-line fix or a short everyday message
+              - key: moderate
+                description: Standard professional work with a known approach, such as a typical function or query, a business email, a comparison or a worked calculation
+              - key: hard
+                description: Needs deep expertise or careful multi-step reasoning, such as subtle concurrency or security issues, hard algorithms, formal proofs, high-stakes legal or architecture design, or strategy with many constraints
+          # One threshold for every label: a confident "hard" escalates to the
+          # strongest lane, and with app context a confident "easy" or
+          # "moderate" picks between the fast and balanced lanes. 0.6 sent
+          # routine professional work to Opus (eval/history/2026-11-proxy-era/realworld/REPORT.md, finding 3).
+          predicate: {gte: 0.8}
+
+        # `underspecified` and the `clarify` route were removed: on vela3-fast
+        # the "too vague?" score does not separate vague from clear requests
+        # (docs/routing-policy.md), it fired on self-contained puzzles, and
+        # vague requests reach the fast lane anyway. One question fewer per
+        # request for the CPU decision model.
+
+        - name: correction
+          description: The user says the assistant's previous answer was wrong.
+          question:
+            type: noul
+            instructions: In the latest message, does the user say the assistant's previous answer was wrong and ask for a corrected answer?
+          # Show the decision model the recent turns, so it sees the answer
+          # the user is disputing.
+          input: {previous_turns: 4}
+          # 0.5, not 0.7: corrections that only say what is wrong ("I said
+          # quarterly", "that errors: ...") score 0.54-0.59, explicit ones
+          # ("that's wrong") 0.73-0.88, and follow-ups that are not
+          # corrections ("thanks!", a tool result, a new question) 0.04-0.25
+          # (eval/collect_signals.py on the dataset and the real-world suite).
+          predicate: {gte: 0.5}
+
+    # -------------------------------------------------------------------------
+    # DECISIONS: lower tier wins first; inside a tier, higher priority wins.
+    # -------------------------------------------------------------------------
+    decisions:
+      # Tier 1 - safety. Refuse before any model is called: the LiteLLM hook
+      # answers this decision with HTTP 400 (SMART_ROUTER_BLOCK_DECISIONS).
+      - name: block-prompt-attack
+        description: Refuse prompt-injection and jailbreak attempts.
+        tier: 1
+        priority: 1000
+        rules:
+          operator: AND
+          # When the prompt-attack check could not run (the decision model
+          # timed out or failed): no_match = allow, the request continues to
+          # the other routes unchecked. Set ROUTER_ATTACK_CHECK_UNAVAILABLE=refuse
+          # (Terraform: attack_check_unavailable) and router/entrypoint.sh turns
+          # the marked line into fail_request at start: the decision API then
+          # answers HTTP 503 and the hook refuses the request. Keep the marker.
+          on_unknown: no_match  # attack-check-unavailable
+          conditions:
+            - {type: jailbreak, name: prompt_attack}
+        modelRefs:
+          - model: claude-haiku
+            use_reasoning: false
+        # Reported in the decision API's `plugins`: the request is refused, not routed.
+        plugins:
+          - type: fast_response
+            configuration:
+              block: true
+              message: This request was blocked by the content policy. Please rephrase it.
+
+      # Tier 2 - hard capability requirements (deterministic signals).
+      - name: vision
+        description: Requests with images go to a vision-capable balanced model.
+        tier: 2
+        priority: 900
+        rules:
+          operator: AND
+          conditions:
+            - {type: input_modality, name: has_image}
+        modelRefs:
+          - model: claude-sonnet
+            use_reasoning: false
+        algorithm: {type: static}
+
+      - name: long-context
+        description: Very large inputs go to the balanced long-context lane.
+        tier: 2
+        priority: 850
+        rules:
+          operator: AND
+          conditions:
+            - {type: context, name: long_context}
+        modelRefs:
+          - model: claude-sonnet
+            use_reasoning: false
+          - model: claude-opus
+            use_reasoning: false
+        algorithm: {type: static}
+
+      # Tier 3 - intent lanes, split by difficulty (eval/history/2026-11-proxy-era/report/REPORT.md,
+      # finding 3). Inside the tier the highest priority wins, so the order
+      # below is the order the Router tries them:
+      #   recovery-hard, recovery         "that was wrong": Opus only when hard
+      #   deep-reasoning                  proofs, or anything judged hard
+      #   document-qa                     the application's hint: a look-up in documents
+      #   quick-task                      tiny (bare message) or easy (with app
+      #                                   context) code/maths/analysis requests
+      #   math, code, analysis            the balanced lane by default
+      #   detailed                        long (bare message) or not easy (with
+      #                                   app context) chat/facts/writing requests
+      #   simple                          everything else that is chat/facts/writing
+      - name: recovery-hard
+        description: The user says the last answer was wrong and the problem is hard - retry with the strongest model.
+        tier: 3
+        priority: 820
+        rules:
+          operator: AND
+          on_unknown: no_match
+          conditions:
+            - {type: conversation, name: has_prior_answer}
+            - {type: systemone, name: correction}
+            - {type: systemone, name: difficulty, label: hard}
+        modelRefs:
+          - model: claude-opus
+            use_reasoning: false
+        algorithm: {type: static}
+
+      - name: recovery
+        description: The user says the last answer was wrong - retry one tier up, on the balanced lane.
+        tier: 3
+        priority: 800
+        rules:
+          operator: AND
+          on_unknown: no_match
+          conditions:
+            - {type: conversation, name: has_prior_answer}
+            - {type: systemone, name: correction}
+        modelRefs:
+          - model: claude-sonnet
+            use_reasoning: false
+        algorithm: {type: static}
+
+      - name: deep-reasoning
+        description: Proofs, and code, maths, analysis or writing judged hard, go to the strongest lane.
+        tier: 3
+        priority: 700
+        rules:
+          operator: OR
+          on_unknown: no_match
+          conditions:
+            - operator: AND
+              conditions:
+                - {type: systemone, name: task, label: math}
+                - {type: keyword, name: proof_request}
+            - operator: AND
+              conditions:
+                - {type: systemone, name: difficulty, label: hard}
+                - operator: OR
+                  conditions:
+                    - {type: systemone, name: task, label: math}
+                    - {type: systemone, name: task, label: code}
+                    - {type: systemone, name: task, label: analysis}
+                    - {type: systemone, name: task, label: writing}
+        modelRefs:
+          - model: claude-opus
+            use_reasoning: false
+        algorithm: {type: static}
+
+      # A look-up in attached or retrieved documents: the length is the
+      # documents, not the difficulty of the question (eval/history/2026-11-proxy-era/realworld/REPORT.md,
+      # finding 2: D06, D08, X02, X04, M08). Only on the application's hint,
+      # and below deep-reasoning, so a question judged hard still goes to the
+      # strongest lane. A hint can only make a request cheaper.
+      - name: document-qa
+        description: The application marks the request as a question about documents; route it to the fast lane unless it is judged hard.
+        tier: 3
+        priority: 650
+        rules:
+          operator: AND
+          conditions:
+            - {type: metadata, name: document_qa_hint}
+        modelRefs:
+          - model: claude-haiku
+            use_reasoning: false
+        algorithm: {type: static}
+
+      - name: quick-task
+        description: Quick code, maths or analysis requests (a quick sum, a one-line snippet) go to the fast lane.
+        tier: 3
+        priority: 600
+        rules:
+          operator: AND
+          on_unknown: no_match
+          conditions:
+            - operator: OR
+              conditions:
+                - {type: systemone, name: task, label: math}
+                - {type: systemone, name: task, label: code}
+                - {type: systemone, name: task, label: analysis}
+            - operator: OR
+              conditions:
+                # A bare user message: trust its length.
+                - operator: AND
+                  conditions:
+                    - {type: context, name: short_request}
+                    - operator: NOT
+                      conditions:
+                        - operator: OR
+                          conditions: &app_context
+                            - {type: conversation, name: has_system_prompt}
+                            - {type: conversation, name: has_prior_answer}
+                            - {type: conversation, name: has_tools}
+                # App context: trust the decision model.
+                - operator: AND
+                  conditions:
+                    - {operator: OR, conditions: *app_context}
+                    - {type: systemone, name: difficulty, label: easy}
+        modelRefs:
+          - model: claude-haiku
+            use_reasoning: false
+        algorithm: {type: static}
+
+      - name: math
+        description: Maths that is neither a proof nor judged hard goes to the balanced lane.
+        tier: 3
+        priority: 550
+        rules:
+          operator: AND
+          on_unknown: no_match
+          conditions:
+            - {type: systemone, name: task, label: math}
+        modelRefs:
+          - model: claude-sonnet
+            use_reasoning: false
+        algorithm: {type: static}
+
+      - name: code
+        description: Coding work goes to the balanced lane.
+        tier: 3
+        priority: 500
+        rules:
+          operator: AND
+          on_unknown: no_match
+          conditions:
+            - {type: systemone, name: task, label: code}
+        modelRefs:
+          - model: claude-sonnet
+            use_reasoning: false
+        algorithm: {type: static}
+
+      - name: analysis
+        description: Planning, design and comparison work that is not judged hard.
+        tier: 3
+        priority: 400
+        rules:
+          operator: AND
+          on_unknown: no_match
+          conditions:
+            - {type: systemone, name: task, label: analysis}
+        modelRefs:
+          - model: claude-sonnet
+            use_reasoning: false
+        algorithm: {type: static}
+
+      - name: detailed
+        description: Substantial chat, fact or writing requests (policies, customer letters, explanations) go to the balanced lane.
+        tier: 3
+        priority: 350
+        rules:
+          operator: AND
+          on_unknown: no_match
+          conditions:
+            - operator: OR
+              conditions:
+                - {type: systemone, name: task, label: chat}
+                - {type: systemone, name: task, label: facts}
+                - {type: systemone, name: task, label: writing}
+            - operator: OR
+              conditions:
+                # A bare user message: trust its length.
+                - operator: AND
+                  conditions:
+                    - {type: context, name: detailed_request}
+                    - operator: NOT
+                      conditions:
+                        - {operator: OR, conditions: *app_context}
+                # App context: trust the decision model.
+                - operator: AND
+                  conditions:
+                    - {operator: OR, conditions: *app_context}
+                    - operator: OR
+                      conditions:
+                        - {type: systemone, name: difficulty, label: moderate}
+                        - {type: systemone, name: difficulty, label: hard}
+        modelRefs:
+          - model: claude-sonnet
+            use_reasoning: false
+        algorithm: {type: static}
+
+      - name: simple
+        description: Short chat, facts and writing go to the fast lane.
+        tier: 3
+        priority: 300
+        rules:
+          operator: OR
+          on_unknown: no_match
+          conditions:
+            - {type: systemone, name: task, label: chat}
+            - {type: systemone, name: task, label: facts}
+            - {type: systemone, name: task, label: writing}
+        modelRefs:
+          - model: claude-haiku
+            use_reasoning: false
+        algorithm: {type: static}
+
+      # Tier 9 - catch-all. Anything unmatched (including unclear intent).
+      - name: default-route
+        description: Everything else goes to the fast lane.
+        tier: 9
+        priority: 100
+        rules:
+          operator: AND
+          conditions: []
+        modelRefs:
+          - model: claude-haiku
+            use_reasoning: false
+        algorithm: {type: static}
+
+global:
+  router:
+    # Never expose x-vsr-trace debug information in production.
+    headers:
+      debug: none
+    # No drain_timeout_seconds: the Router runs in extproc gateway mode
+    # (router/Dockerfile), which refuses it; decisions take seconds, and ECS
+    # gives a stopping task stopTimeout (120 s) anyway.
+
+  model_catalog:
+    # The decision model that answers the jailbreak, complexity and systemone
+    # questions. vela3-fast runs on CPU inside the Router task (~7 GB RAM).
+    # It is downloaded once from Hugging Face into /app/models (EFS on AWS).
+    deployments:
+      primary:
+        provider: model_runtime
+        artifact: vllm-sr/vela3-fast
+        device: cpu
+    system:
+      decision_model:
+        deployment: primary
+
+  services:
+    # Decision API, the Router's only interface: LiteLLM's smart_router_hook asks
+    # POST /api/v1/routing/preview which lane to use (no generation), then
+    # calls the model itself under the caller's own key.
+    # - Bearer token required. The only role previews routes and reads health:
+    #   nothing that reads or changes config. An empty or unset
+    #   ROUTER_PREVIEW_TOKEN rejects every call (fails closed).
+    # - Reachable only where the network allows port 8080: on AWS, the bundled
+    #   LiteLLM over the private network (router.smart-router.internal), and
+    #   the ALB path rule (HTTPS only) in external mode or with
+    #   enable_decision_api = true.
+    # - Health checks cannot send the token: router/readiness.py answers an
+    #   unauthenticated GET :8081/ready with this API's readiness (status only),
+    #   and GET :8081/healthy for container health checks.
+    management_api:
+      bind_address: 0.0.0.0
+      port: 8080
+      remote_exposure: true
+      auth:
+        mode: bearer
+        roles:
+          decision: [health.read, ready.read, classify.invoke]
+        tokens:
+          - env: ROUTER_PREVIEW_TOKEN
+            role: decision
+
+    # Neither stack runs a trace collector. Left unset, the Router exports
+    # OTLP traces to its own default collector name and logs a "traces export"
+    # error every few seconds. To trace, set enabled: true and
+    # exporter: {type: otlp, endpoint: "<collector-host>:4317"} (for example an
+    # ADOT sidecar on ECS); check what the spans contain before sending them
+    # anywhere shared.
+    observability:
+      tracing:
+        enabled: false
+
+  # No response cache: no decision enables the response_cache plugin, because
+  # answers may contain sensitive data. See docs/routing-policy.md to add one.

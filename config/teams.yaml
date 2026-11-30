@@ -21,6 +21,13 @@
 #   keys          name, budget_usd, budget_period, rpm, tpm, tags (spend reporting: proj:, cc:, env:)
 #   observability redact_content: true = prompts/answers are NOT sent to Langfuse (tokens, cost,
 #                 latency still are)
+#   autorouter    (autorouter hook, config/hooks.yaml) enabled: false = no smart-router/auto for this
+#                 team. lanes: {fast|balanced|reasoning: model} = which of the team's models serves
+#                 a lane; lanes not listed use the hook's default when the team may call it, else
+#                 the closest lane the team has. Routing and savings are visible to the admin only.
+#
+# Grafana: every team gets its own Grafana org with a viewer login team-<id> (password: .env
+# GRAFANA_TEAM_<ID>_PASSWORD) that shows ONLY that team's spend (config/stack.yaml grafana.team_logins).
 
 org:
   id: aixoffice
@@ -49,6 +56,8 @@ teams:
     models: [gemini-embedding-001, gpt-oss-20b, qwen3.8-27b]
     budget: { max_usd: 200, period: 1mo }
     limits: { rpm: 300, tpm: 1000000 }
+    autorouter:
+      lanes: { balanced: qwen3.8-27b, reasoning: qwen3.8-27b }   # no gemini / gpt-oss-120b here
     keys:
       - name: reranker-prod
         budget_usd: 200
@@ -63,6 +72,8 @@ teams:
     limits: { rpm: 120, tpm: 500000 }
     observability:
       redact_content: true          # legal documents never leave the gateway in traces
+    autorouter:
+      lanes: { fast: qwen3.8-27b }  # no gpt-oss-20b here (the Router is local: no text leaves the stack)
     keys:
       - name: reviewer-prod
         budget_usd: 300

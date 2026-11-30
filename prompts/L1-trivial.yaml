@@ -1,0 +1,38 @@
+# Routing prompts, level 1 (trivial): Small talk, short facts, vague requests: the fast lane.
+# Used by `.\run.ps1 test-routing` (tests/e2e/routing_e2e.py), sent by every team. Format: prompts/README.md
+
+level: 1
+name: trivial
+description: 'Small talk, short facts, vague requests: the fast lane.'
+prompts:
+- id: small-talk
+  description: A greeting with nothing to solve.
+  source: router probes (vLLMSemanticRouter router/probes.yaml)
+  expect_decisions:
+  - simple
+  - default-route
+  expect_lane: fast
+  messages:
+  - role: user
+    content: Hi there! How are you today?
+- id: short-fact
+  description: A single fact any model knows.
+  source: router probes (vLLMSemanticRouter router/probes.yaml)
+  expect_decisions:
+  - simple
+  - default-route
+  expect_lane: fast
+  messages:
+  - role: user
+    content: What is the capital of Australia?
+- id: vague-request
+  description: 'An unclear request: there is no clarify route, so it must stay on the fast lane.'
+  source: router probes (vLLMSemanticRouter router/probes.yaml)
+  expect_decisions:
+  - quick-task
+  - simple
+  - default-route
+  expect_lane: fast
+  messages:
+  - role: user
+    content: i want to build demo of ivirma

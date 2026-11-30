@@ -1,10 +1,24 @@
 apiVersion: 1
 
+# All file-provisioned dashboards go to the main org (orgId 1) = the ADMIN org. Team viewer
+# logins are in their own Grafana org (tools/provision.py), with their own datasource and the
+# team dashboard only, so they never see these.
 providers:
   - name: litellm
+    orgId: 1
     folder: LiteLLM
     type: file
     disableDeletion: false
     allowUiUpdates: true
     options:
       path: /var/lib/grafana/dashboards
+
+  # Dashboards that enabled hooks add (e.g. the autorouter's usage and savings).
+  - name: admin-only
+    orgId: 1
+    folder: Admin only
+    type: file
+    disableDeletion: false
+    allowUiUpdates: false
+    options:
+      path: /var/lib/grafana/dashboards-admin

@@ -9,9 +9,14 @@ LiteLLM image). Reads what tools/render.py resolved in .build/ (teams.json, mode
   4. keys          one key per entry, with the FIXED secret from .env (KEY_<TEAM>_<KEY>);
                    a changed secret in .env replaces the key (rotation)
   5. hooks         each enabled hook's provision() (observability: Langfuse project per team)
+  6. grafana       one Grafana org per team ("Team <id>") with a viewer login (team-<id>, password
+                   GRAFANA_TEAM_<ID>_PASSWORD in .env), a datasource on the team's read-only DB
+                   role (sees only its own team) and the "Team spend" dashboard. The main org stays
+                   admin-only (all teams, the autorouter dashboard).
 Nothing is deleted when removed from the config; leftovers are reported.
 """
 
+import base64
 import hashlib
 import importlib
 import json
@@ -19,6 +24,7 @@ import os
 import sys
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 
 ROOT = "/w"
@@ -194,6 +200,124 @@ def ensure_key(k, team_id, live):
     say(f"key  {k['alias']:<22} {action} ({txt}; secret = .env {k['env']})")
 
 
+# ------------------------------------------------------------------ 6 grafana: one org per team
+GRAFANA_URL = os.environ.get("GRAFANA_URL", "http://grafana:3001").rstrip("/")
+ADMIN_ORG = 1
+TEAM_DS_UID = "team-pg"
+
+
+def grafana(method, path, body=None, org=None, ok=(200,)):
+    auth = base64.b64encode(f"{os.environ['GRAFANA_ADMIN_USER']}:{os.environ['GRAFANA_ADMIN_PASSWORD']}".encode()).decode()
+    headers = {"Authorization": f"Basic {auth}", "Content-Type": "application/json", "Accept": "application/json"}
+    if org is not None:
+        headers["X-Grafana-Org-Id"] = str(org)
+    data = json.dumps(body).encode() if body is not None else None
+    req = urllib.request.Request(GRAFANA_URL + path, data=data, method=method, headers=headers)
+    try:
+        with urllib.request.urlopen(req, timeout=30) as r:
+            raw, status = r.read().decode(), r.status
+    except urllib.error.HTTPError as e:
+        raw, status = e.read().decode(errors="replace"), e.code
+    try:
+        res = json.loads(raw) if raw else {}
+    except ValueError:
+        res = {"raw": raw}
+    if status not in ok:
+        raise ApiError(method, "grafana" + path, status, res)
+    return status, res
+
+
+def grafana_login_works(login, password):
+    auth = base64.b64encode(f"{login}:{password}".encode()).decode()
+    req = urllib.request.Request(GRAFANA_URL + "/api/user", headers={"Authorization": f"Basic {auth}"})
+    try:
+        with urllib.request.urlopen(req, timeout=15) as r:
+            return r.status == 200
+    except (urllib.error.URLError, OSError):
+        return False
+
+
+def ensure_team_grafana(t):
+    g = t["grafana"]
+    password, db_password = os.environ.get(g["password_env"], ""), os.environ.get(g["db_password_env"], "")
+    if not password or not db_password:
+        raise SystemExit(f"  FAIL  .env: {g['password_env']} / {g['db_password_env']} missing (re-run the runner, it generates them)")
+
+    # org (the admin who creates it becomes its Admin)
+    status, org = grafana("GET", "/api/orgs/name/" + urllib.parse.quote(g["org"]), ok=(200, 404))
+    org_id = org.get("id") if status == 200 else grafana("POST", "/api/orgs", {"name": g["org"]})[1]["orgId"]
+
+    # viewer login: only in its own org, never in the admin org or another team's org
+    status, user = grafana("GET", "/api/users/lookup?loginOrEmail=" + urllib.parse.quote(g["login"]), ok=(200, 404))
+    if status == 200:
+        uid = user["id"]
+        if not grafana_login_works(g["login"], password):   # Grafana refuses to "change" to the same password
+            grafana("PUT", f"/api/admin/users/{uid}/password", {"password": password})
+        if user.get("isGrafanaAdmin"):
+            grafana("PUT", f"/api/admin/users/{uid}/permissions", {"isGrafanaAdmin": False})
+    else:
+        uid = grafana("POST", "/api/admin/users", {"name": f"{t['name']} (team viewer)", "login": g["login"],
+                                                  "email": f"{g['login']}@gateway.local", "password": password,
+                                                  "OrgId": org_id})[1]["id"]
+    _, orgs = grafana("GET", f"/api/users/{uid}/orgs")
+    member = False
+    for o in orgs if isinstance(orgs, list) else []:
+        if o.get("orgId") == org_id:
+            member = True
+            if o.get("role") != "Viewer":
+                grafana("PATCH", f"/api/orgs/{org_id}/users/{uid}", {"role": "Viewer"})
+        else:
+            grafana("DELETE", f"/api/orgs/{o['orgId']}/users/{uid}", ok=(200, 400, 403, 404))
+    if not member:
+        grafana("POST", f"/api/orgs/{org_id}/users", {"loginOrEmail": g["login"], "role": "Viewer"}, ok=(200, 409))
+    grafana("POST", f"/api/users/{uid}/using/{org_id}", ok=(200, 400, 403))
+    # With auto-assign off, Grafana also creates an empty personal org named after the e-mail.
+    status, personal = grafana("GET", "/api/orgs/name/" + urllib.parse.quote(f"{g['login']}@gateway.local"), ok=(200, 404))
+    if status == 200 and personal.get("id") not in (None, ADMIN_ORG, org_id):
+        grafana("DELETE", f"/api/orgs/{personal['id']}", ok=(200, 404))
+
+    # datasource: the team's read-only role (team_reporting views, own rows only)
+    ds = {"name": "Team spend", "uid": TEAM_DS_UID, "type": "grafana-postgresql-datasource", "access": "proxy",
+          "url": f"postgres:{os.environ.get('PORT_POSTGRES', '5432')}", "user": g["db_role"], "isDefault": True,
+          "jsonData": {"database": "litellm", "sslmode": "disable", "postgresVersion": 1700, "timescaledb": False,
+                       "maxOpenConns": 2},
+          "secureJsonData": {"password": db_password}}
+    status, cur = grafana("GET", f"/api/datasources/uid/{TEAM_DS_UID}", org=org_id, ok=(200, 404))
+    if status == 200:
+        grafana("PUT", f"/api/datasources/uid/{TEAM_DS_UID}", {**ds, "id": cur.get("id")}, org=org_id)
+    else:
+        grafana("POST", "/api/datasources", ds, org=org_id)
+
+    # the team dashboard, as the org's home
+    with open(os.path.join(BUILD, "grafana", "team", "team-spend.json"), encoding="utf-8") as f:
+        dash = json.load(f)
+    dash.pop("id", None)
+    grafana("POST", "/api/dashboards/db", {"dashboard": dash, "overwrite": True, "message": "gateway provisioning"}, org=org_id)
+    grafana("PUT", "/api/org/preferences", {"homeDashboardUID": dash["uid"]}, org=org_id)
+    say(f"grafana {t['id']:<12} org '{g['org']}' (id {org_id}), viewer {g['login']} (password .env {g['password_env']})")
+
+
+def provision_grafana(teams):
+    for _ in range(24):
+        try:
+            grafana("GET", "/api/health")
+            break
+        except (ApiError, urllib.error.URLError, OSError):
+            time.sleep(5)
+    wanted = [t for t in teams if t.get("grafana")]
+    if not wanted:
+        say("team logins off (config/stack.yaml grafana.team_logins) - only the admin org exists")
+        return
+    for t in wanted:
+        ensure_team_grafana(t)
+    _, users = grafana("GET", f"/api/orgs/{ADMIN_ORG}/users")
+    strays = [u["login"] for u in users if isinstance(u, dict) and str(u.get("login", "")).startswith("team-")]
+    for u in users if isinstance(users, list) else []:
+        if u.get("login") in strays:
+            grafana("DELETE", f"/api/orgs/{ADMIN_ORG}/users/{u['userId']}", ok=(200, 400, 404))
+    say(f"admin org (id {ADMIN_ORG}): admin only" + (f" (removed team logins {strays})" if strays else ""))
+
+
 # ------------------------------------------------------------------ main
 def main():
     teams_cfg, models, hooks = load("teams.json"), load("models.json"), load("hooks.json")
@@ -238,6 +362,9 @@ def main():
             continue
         cls.provision(ctx, h["settings"])
     ctx.save_state()
+
+    print("== grafana (admin org + one org per team)")
+    provision_grafana(teams)
 
     wanted_t = {t["id"] for t in teams}
     wanted_k = {k["alias"] for t in teams for k in t["keys"]} | {METRICS_ALIAS}

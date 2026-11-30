@@ -70,9 +70,12 @@ x-tool: &tool
     LITELLM_URL: http://litellm:${PORT_LITELLM}
     LANGFUSE_URL: http://langfuse-web:${PORT_LANGFUSE}
     PROMETHEUS_URL: http://prometheus:${PORT_PROMETHEUS}
+    GRAFANA_URL: http://grafana:${PORT_GRAFANA}
     PROJECT: ${COMPOSE_PROJECT_NAME}
     REPLICAS: ${LITELLM_REPLICAS:-2}
     PORT_LITELLM: ${PORT_LITELLM}
+    PORT_POSTGRES: ${PORT_POSTGRES}
+    LITELLM_LOCAL_MODEL_COST_MAP: "True"    # hooks import LiteLLM: no price-list download
   depends_on:
     litellm: { condition: service_healthy }
 
@@ -84,11 +87,19 @@ services:
       replicas: ${LITELLM_REPLICAS:-2}
     mem_limit: 1536m
     networks: [edge, internal]
-    image: ${IMG_LITELLM}
-    pull_policy: ${PULL_POLICY:-missing}
+    # Built by the runner: images.litellm + gateway/ entrypoint + the ENABLED hooks only
+    # (gateway/Dockerfile, context staged by tools/render.py in .build/litellm-image/).
+    # BUILD_ROOT: the runner builds from a local copy of the context (a project inside OneDrive
+    # holds cloud reparse-point files that Docker's builder refuses); "." without the runner.
+    build:
+      context: ${BUILD_ROOT:-.}/.build/litellm-image
+      args:
+        LITELLM_IMAGE: ${IMG_LITELLM}
+        GATEWAY_HOOKS: ${GATEWAY_HOOKS:-}
+    image: ${IMG_GATEWAY}
     restart: unless-stopped
     command: ["--config", "/etc/litellm/config.yaml", "--port", "${PORT_LITELLM}"]
-    env_file: [.build/litellm.env]          # provider credentials only
+    env_file: [.build/litellm.env]          # provider credentials + what enabled hooks need
     environment:
       SSL_CERT_FILE: ${LITELLM_CA_FILE}
       DATABASE_URL: postgresql://litellm:${LITELLM_DB_PASSWORD}@postgres:${PORT_POSTGRES}/litellm
@@ -103,12 +114,9 @@ services:
       LANGFUSE_HOST: http://langfuse-web:${PORT_LANGFUSE}
       LANGFUSE_PUBLIC_KEY: ${LANGFUSE_PUBLIC_KEY}
       LANGFUSE_SECRET_KEY: ${LANGFUSE_SECRET_KEY}
-      GATEWAY_HOOKS_FILE: /etc/litellm/hooks.json
-      PYTHONDONTWRITEBYTECODE: "1"
     volumes:
+      # Hook code + hooks.json are baked into the image; only the LiteLLM config is mounted.
       - ./.build/litellm.yaml:/etc/litellm/config.yaml:ro
-      - ./.build/hooks.json:/etc/litellm/hooks.json:ro
-      - ./gateway:/etc/litellm/gateway:ro
       - ./certs:/certs:ro
     ports: ["${BIND_ADDRESS:-127.0.0.1}:${PORT_LITELLM}-${PORT_LITELLM_LAST}:${PORT_LITELLM}"]
     depends_on:
@@ -210,11 +218,14 @@ services:
       GRAFANA_RO_DB_PASSWORD: ${GRAFANA_RO_DB_PASSWORD}
     volumes:
       - ./services/postgres/sql:/sql:ro
+      # generated: per-team read-only roles + SQL of enabled hooks (tools/render.py)
+      - ./.build/db:/sql-gen:ro
     entrypoint: ["sh", "-c"]
     command:
       - |
         set -e
-        for f in /sql/*.sql; do
+        for f in /sql/*.sql /sql-gen/*.sql; do
+          [ -f "$$f" ] || continue
           echo "db-setup: $$f"
           psql -v ON_ERROR_STOP=1 -q -v ro_pw="$$GRAFANA_RO_DB_PASSWORD" -f "$$f"
         done
@@ -234,13 +245,16 @@ services:
     entrypoint: ["python", "-I", "-u", "/w/tools/provision.py"]
 
   # End-to-end self-test (temporary keys only).
+  # `run test-routing` runs tests/e2e/routing_e2e.py in the same service.
   selftest:
     <<: *tool
     volumes:
       - ./.build:/w/.build:ro
       - ./.state:/w/.state:ro
-      - ./tools:/w/tools:ro
-    entrypoint: ["python", "-I", "-u", "/w/tools/selftest.py"]
+      - ./tests/e2e:/w/tests/e2e:ro         # selftest.py, routing_e2e.py
+      - ./gateway:/w/gateway:ro             # routing test: Router policy
+      - ./prompts:/w/prompts:ro             # routing test: the prompt set
+    entrypoint: ["python", "-I", "-u", "/w/tests/e2e/selftest.py"]
 
   # ================================================================ metrics
   prometheus:
@@ -276,6 +290,11 @@ services:
       GF_SECURITY_ADMIN_USER: ${GRAFANA_ADMIN_USER}
       GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD}
       GF_USERS_ALLOW_SIGN_UP: "false"
+      # The main org (id 1) is the ADMIN org: every dashboard of all teams, the admin-only
+      # autorouter dashboard. Team viewer logins live in their own org (provision step) and are
+      # never added to the main org.
+      GF_USERS_AUTO_ASSIGN_ORG: "false"
+      GF_USERS_VIEWERS_CAN_EDIT: "false"
       GF_ANALYTICS_REPORTING_ENABLED: "false"
       GF_ANALYTICS_CHECK_FOR_UPDATES: "false"
       GF_ANALYTICS_CHECK_FOR_PLUGIN_UPDATES: "false"
@@ -291,6 +310,7 @@ services:
     volumes:
       - ./services/grafana/provisioning:/etc/grafana/provisioning:ro
       - ./.build/grafana/dashboards:/var/lib/grafana/dashboards:ro
+      - ./.build/grafana/admin:/var/lib/grafana/dashboards-admin:ro    # admin org only (hooks)
       - grafana-data:/var/lib/grafana
     ports: ["${BIND_ADDRESS:-127.0.0.1}:${PORT_GRAFANA}:${PORT_GRAFANA}"]
     depends_on:

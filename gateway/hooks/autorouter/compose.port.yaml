@@ -1,0 +1,8 @@
+# Autorouter hook: publishes the Router's decision API on the host, as the upstream stack does
+# (127.0.0.1:8080), so its demo page, evaluation and smoke tools work against this Router.
+# Added only while settings.decision_api_port is set (config/hooks.yaml; null = not published).
+# Bearer token required (ROUTER_PREVIEW_TOKEN in .env); bound to server.bind of config/stack.yaml.
+services:
+  router:
+    ports:
+      - "${BIND_ADDRESS:-127.0.0.1}:${ROUTER_DECISION_PORT:-8080}:8080"

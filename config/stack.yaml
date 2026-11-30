@@ -34,6 +34,11 @@ cache:
 prometheus:
   retention: 30d
 
+grafana:
+  # true = one Grafana org per team with a viewer login (team-<id>) that sees only that team's
+  # spend. The main org is admin-only: all teams, and the autorouter's usage and savings.
+  team_logins: true
+
 images:
   # always  = pull every image on each run (latest patch of the tags below)
   # missing = pull only images not yet on this machine
@@ -51,3 +56,8 @@ images:
   grafana: grafana/grafana:13.3.1
   prometheus: prom/prometheus:v3.13.3              # LTS line
   python: python:3.13-alpine                       # local-s3 blob store only
+  # Pulled only while the autorouter hook is enabled (base of its Router image). Pinned by tag AND
+  # digest: the v0.5 config format is newer than the v0.4.0 release, so a dated nightly is pinned.
+  router: ghcr.io/vllm-project/semantic-router/vllm-sr:nightly-20261116@sha256:ceb2613d9c78ede2a831490474b184b5a7befbc02c730b3fe5af4f67cc1572e4
+  # LiteLLM itself runs as llm-gateway-litellm:local, built on every run from images.litellm with
+  # the enabled hooks baked in (gateway/Dockerfile).

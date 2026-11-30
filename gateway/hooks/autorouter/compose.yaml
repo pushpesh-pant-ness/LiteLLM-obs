@@ -1,0 +1,54 @@
+# Autorouter hook: the Router service. Added to `docker compose` by the runner ONLY while the hook
+# is enabled in config/hooks.yaml (build.py lists this file in .build/compose-files.txt). Disable
+# the hook and re-run: the container is removed (--remove-orphans); its model volume is kept.
+#
+# Paths are relative to the project folder (the folder of compose.yaml).
+#
+#   litellm (autorouter hook) --POST :8080/api/v1/routing/preview, bearer token--> router
+#   The Router decides the lane; LiteLLM calls the model. No host port: internal networks only.
+
+services:
+  router:
+    logging:
+      driver: json-file
+      options: { max-size: "10m", max-file: "3" }
+    build:
+      # BUILD_ROOT: local copy made by the runner (see compose.yaml, service litellm)
+      context: ${BUILD_ROOT:-.}/gateway/hooks/autorouter/router
+      args:
+        VLLM_SR_IMAGE: ${IMG_ROUTER}
+    image: ${COMPOSE_PROJECT_NAME}-router:local
+    # The CPU decision model needs about 7 GB; the Router about 12 GB in total under load.
+    mem_limit: 12g
+    # edge: the first start downloads the decision model (~6.6 GB) from Hugging Face.
+    # Alias: the Router's private name in the upstream stack, so its tools' defaults work here too.
+    networks:
+      edge:
+        aliases: [router.smart-router.internal]
+      internal:
+        aliases: [router.smart-router.internal]
+    restart: unless-stopped
+    # Hardened like the upstream ECS task: non-root, read-only root fs, no capabilities.
+    user: "65532:65532"
+    read_only: true
+    tmpfs:
+      - /tmp:size=1g,mode=1777
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    # ROUTER_PREVIEW_TOKEN, ROUTER_ATTACK_CHECK_UNAVAILABLE, HF_TOKEN, CA bundle variables
+    # (written by build.py from .env and the hook settings).
+    env_file: [.build/router.env]
+    volumes:
+      - router-models:/app/models
+      - ./certs:/certs:ro
+    healthcheck:
+      # Healthy once the decision model is loaded (readiness.py :8081/healthy).
+      test: ["CMD", "python3", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8081/healthy', timeout=5)"]
+      interval: 15s
+      timeout: 10s
+      retries: 4
+      start_period: 30m
+    stop_grace_period: 2m
+
+volumes:
+  router-models:

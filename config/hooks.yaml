@@ -5,7 +5,9 @@
 #
 # Fields
 #   name        unique label (logs, x-gateway-hooks response header)
-#   module      file in gateway/hooks/ (without .py) that defines `HOOK = <your Hook class>`
+#   module      gateway/hooks/<module>.py, or a package gateway/hooks/<module>/, that defines
+#               `HOOK = <your Hook class>`. Only enabled hooks are baked into the LiteLLM image.
+#               A package may have build.py: what the hook adds at build time (docs/HOOKS.md).
 #   enabled     false = not loaded at all
 #   fail_open   true  = an error inside the hook is logged and the request continues
 #               false = an error rejects the request (use for guardrails / policy hooks)
@@ -30,6 +32,39 @@ hooks:
       tag_requests: true          # adds team:<id>, org:<id> tags (Langfuse, spend tags)
       log_requests: true          # one JSON line per request on stdout (no prompt text)
 
+  # Picks the model per request: apps send model "smart-router/auto" and the bundled Smart Router
+  # (vLLM Semantic Router, a local container) chooses a lane - fast for chat and short answers,
+  # balanced for code / analysis / images / long documents, reasoning for hard problems - and
+  # refuses prompt-injection attempts (HTTP 400). The lane becomes one of the CALLING TEAM's
+  # models (config/teams.yaml `autorouter:`). Every routed request is recorded with its real cost
+  # and what it would have cost on the baseline model: ADMIN ONLY (Grafana main org, folder
+  # "Admin only"); teams see only their spend per model, never routing or savings.
+  # enabled: false = no auto model, no Router container, no autorouter code in the LiteLLM image.
+  # Needs ~12 GB more Docker memory; the first start downloads ~6.6 GB. Guide: docs/AUTOROUTER.md.
+  - name: autorouter
+    module: autorouter            # package gateway/hooks/autorouter/ (build.py runs at build time)
+    enabled: true
+    fail_open: false              # an unexpected error refuses the request: never an unrouted call
+    settings:
+      model: smart-router/auto    # what apps send
+      lanes:                      # default model per lane (teams.yaml can override per team)
+        fast: gpt-oss-20b
+        balanced: gemini-3.6-flash      # must accept images and long inputs
+        reasoning: gpt-oss-120b
+      teams_default: true         # teams without `autorouter:` in teams.yaml get it
+      fail_mode: open             # Router down: open = fallback lane, unchecked | closed = HTTP 503
+      fallback_lane: balanced
+      # As the upstream bundled LiteLLM: a failing lane model falls back one lane down within the
+      # team (reasoning -> balanced -> fast), a too-long fast request goes up to balanced.
+      lane_fallbacks: true
+      decision_api_port: 8080     # Router decision API on 127.0.0.1 (token), as upstream; null = off
+      timeout_seconds: 60         # the CPU decision model takes seconds per request
+      # Savings = baseline cost - real cost, same tokens. costliest_lane = the most expensive of
+      # the team's lane models | strongest_lane = the team's reasoning model | <a model name>.
+      savings_baseline: costliest_lane
+      response_headers: false     # true = x-smart-router-* headers tell callers the decision
+      wait_minutes: 5             # how long the runner waits for the Router (not a failure)
+
   # Keeps cached responses per team: identical prompts from two teams never share a cache entry.
   - name: cache-isolation
     module: cache_isolation
@@ -39,12 +74,6 @@ hooks:
       scope: team                 # team | key | global
 
   # ---- examples of hooks to add later (modules not written yet)
-  # - name: autorouter            # pick the model per request (cost / latency / prompt size)
-  #   module: autorouter
-  #   enabled: false
-  #   fail_open: true
-  #   settings: { default: gpt-oss-20b, long_prompt: gemini-3.6-flash, long_prompt_tokens: 8000 }
-  #
   # - name: prompt-compression    # shrink long prompts before they reach the provider
   #   module: prompt_compression
   #   enabled: false
